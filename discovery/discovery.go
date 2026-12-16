@@ -1,7 +1,10 @@
 package discovery
 
 import (
+	"context"
+	"io"
 	"log/slog"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +26,9 @@ const (
 	TargetTypeShellyPlus = "shellyplus"
 	TargetTypeShellyGen2 = "shellygen2"
 	TargetTypeShellyGen3 = "shellygen3"
+
+	targetVerifyTimeout     = 2 * time.Second
+	targetVerifyConcurrency = 8
 )
 
 type (
@@ -215,12 +221,45 @@ func (d *serviceDiscovery) Run(timeout time.Duration) {
 	close(targetChannel)
 	wg.Wait()
 
+	seen := make(map[string]struct{}, len(targetList))
+	for _, target := range targetList {
+		seen[target.Address] = struct{}{}
+	}
+
+	// Keep existing targets visible while validating the ones mDNS did not confirm.
+	d.lock.RLock()
+	var missingTargets []DiscoveryTarget
+	missingHealth := make(map[string]int)
+	for address, target := range d.targetList {
+		if target.Static {
+			continue
+		}
+		if _, found := seen[address]; !found {
+			missingTargets = append(missingTargets, *target)
+			missingHealth[address] = target.Health
+		}
+	}
+	d.lock.RUnlock()
+
+	aliveTargets := d.verifyTargets(missingTargets)
+
 	d.lock.Lock()
 	defer d.lock.Unlock()
 
 	// reduce all non-discovered targets health
-	for _, target := range d.targetList {
+	for address, target := range d.targetList {
 		if target.Static {
+			continue
+		}
+		if _, found := seen[address]; found {
+			continue
+		}
+		if aliveTargets[address] {
+			target.Health = TargetHealthGood
+			continue
+		}
+		if health, ok := missingHealth[address]; ok && target.Health != health {
+			// Target was updated by a probe while verification was running.
 			continue
 		}
 		// set to low health if target was healthy before
@@ -332,6 +371,49 @@ func (d *serviceDiscovery) upsertTarget(target DiscoveryTarget) {
 		target.DeviceName = existing.DeviceName
 	}
 	d.targetList[target.Address] = &target
+}
+
+func (d *serviceDiscovery) verifyTargets(targets []DiscoveryTarget) map[string]bool {
+	alive := make(map[string]bool, len(targets))
+	if len(targets) == 0 {
+		return alive
+	}
+
+	results := make([]bool, len(targets))
+	wg := sync.WaitGroup{}
+	sem := make(chan struct{}, targetVerifyConcurrency)
+	for i, target := range targets {
+		wg.Add(1)
+		go func(i int, target DiscoveryTarget) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			results[i] = d.verifyTarget(target)
+		}(i, target)
+	}
+	wg.Wait()
+
+	for i, target := range targets {
+		alive[target.Address] = results[i]
+	}
+	return alive
+}
+
+func (d *serviceDiscovery) verifyTarget(target DiscoveryTarget) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), targetVerifyTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.BaseUrl()+"/shelly", nil)
+	if err != nil {
+		return false
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return false
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	return true
 }
 
 func (d *serviceDiscovery) MarkTarget(address string, healthy bool) {

@@ -196,7 +196,7 @@ func (d *serviceDiscovery) Run(timeout time.Duration) {
 					Hostname:   target.Name,
 					Port:       target.Port,
 					Address:    target.Address,
-					Type:       TargetTypeShellyGen2,
+					Type:       TargetTypeShellyGen3,
 					Generation: target.Generation,
 					Static:     false,
 				}
